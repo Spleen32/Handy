@@ -380,7 +380,6 @@ pub struct DiarizerFile {
     pub repo_id: String,
     pub revision: String,
     pub filename: String,
-    pub size_bytes: u64,
 }
 
 pub static DIARIZER: Lazy<Option<DiarizerFile>> = Lazy::new(|| {
@@ -393,7 +392,6 @@ pub static DIARIZER: Lazy<Option<DiarizerFile>> = Lazy::new(|| {
         repo_id: model.repository.clone(),
         revision: model.revision.clone(),
         filename: file.filename.clone(),
-        size_bytes: file.size,
     })
 });
 
@@ -542,7 +540,6 @@ mod tests {
         let diarizer = DIARIZER.as_ref().expect("catalog has the diarizer");
         assert!(diarizer.filename.ends_with(".gguf"));
         assert!(!diarizer.filename.contains('/'));
-        assert!(diarizer.size_bytes > 0);
     }
 
     #[test]

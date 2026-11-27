@@ -176,7 +176,8 @@ pub fn assign(
 /// Give each timed piece of text a speaker, and join runs of the same
 /// speaker into lines. Speakers are renumbered 1, 2, 3… in the order they
 /// first speak. Empty when there are no turns to go by.
-pub fn label(pieces: &[TimedText], turns: &[Turn]) -> Vec<SpeakerLine> {
+#[cfg(test)]
+fn label(pieces: &[TimedText], turns: &[Turn]) -> Vec<SpeakerLine> {
     label_renumbered(pieces, turns).0
 }
 
