@@ -36,6 +36,7 @@ import { AudioPlayer, AudioPlayerGroup } from "../../ui/AudioPlayer";
 import { Button } from "../../ui/Button";
 import { copyToClipboard } from "./clipboard";
 import { SpeakerNames } from "./SpeakerNames";
+import { MeetingTranscript } from "./MeetingTranscript";
 import {
   pickAndTranscribeFiles,
   useFileReadsStore,
@@ -535,6 +536,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
         </div>
       </div>
 
+      {entry.source_name && !retrying && <MeetingTranscript entry={entry} />}
       {hasTranscription && !retrying && <SpeakerNames entry={entry} />}
 
       <div className="flex flex-col items-start gap-1 pb-2">

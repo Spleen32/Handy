@@ -720,6 +720,14 @@
       "readingFile": "Reading file...",
       "showMore": "Show more",
       "showLess": "Show less",
+      "meetingTranscript": {
+        "add": "Add Teams transcript…",
+        "hint": "Label speakers by name from a Teams transcript (.vtt) of this meeting. Handy keeps its own words and takes only who spoke when. Works with any number of people.",
+        "files": "Meeting transcripts",
+        "using": "Speakers from {{name}}",
+        "remove": "Stop using this transcript",
+        "attachError": "Couldn't use that transcript."
+      },
       "speakers": {
         "label": "Speakers:",
         "defaultName": "Speaker {{number}}",

@@ -1,6 +1,9 @@
 //! Speaker labels for file transcripts: who spoke when (diarization, with the
-//! Sortformer model loaded in Handy's process on CPU), matched to the
-//! transcript's timed words to make lines like "Speaker 1: ...".
+//! Sortformer model loaded in Handy's process on CPU, or a meeting transcript
+//! such as Teams' .vtt), matched to the transcript's timed words to make
+//! lines like "Speaker 1: ...".
+
+pub mod vtt;
 
 use anyhow::{anyhow, Result};
 use log::info;
@@ -43,6 +46,18 @@ pub struct SpeakerLine {
     /// When the line starts, in milliseconds from the start of the file.
     pub start_ms: i64,
     pub text: String,
+}
+
+/// Who spoke when, with the speakers' names when known.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeakerTurns {
+    /// Sorted by start time.
+    pub turns: Vec<Turn>,
+    /// Names by the turns' speaker numbers.
+    pub names: BTreeMap<u32, String>,
+    /// Whether the turns come from another clock (a meeting transcript) and
+    /// may need shifting to line up with the recording.
+    pub align: bool,
 }
 
 /// Who spoke when in 16 kHz mono `pcm`, using the diarization model at
@@ -126,12 +141,49 @@ fn nearest_speaker(turns: &[Turn], t0: i64, t1: i64) -> Option<u32> {
         .map(|turn| turn.speaker)
 }
 
+/// Give each timed piece of text a speaker from `who`, and join runs of the
+/// same speaker into lines; returns them with the speakers' names. Meeting
+/// transcript turns are first shifted to line up with the recording.
+pub fn assign(
+    pieces: &[TimedText],
+    who: &SpeakerTurns,
+) -> (Vec<SpeakerLine>, BTreeMap<u32, String>) {
+    let shifted;
+    let turns = if who.align {
+        let offset = vtt::best_offset(pieces, &who.turns);
+        info!("Meeting transcript lines up with the recording at {offset} ms");
+        shifted = who
+            .turns
+            .iter()
+            .map(|t| Turn {
+                t0_ms: t.t0_ms + offset,
+                t1_ms: t.t1_ms + offset,
+                speaker: t.speaker,
+            })
+            .collect::<Vec<_>>();
+        &shifted
+    } else {
+        &who.turns
+    };
+    let (lines, renumbered) = label_renumbered(pieces, turns);
+    let names = renumbered
+        .into_iter()
+        .filter_map(|(original, new)| Some((new, who.names.get(&original)?.clone())))
+        .collect();
+    (lines, names)
+}
+
 /// Give each timed piece of text a speaker, and join runs of the same
 /// speaker into lines. Speakers are renumbered 1, 2, 3… in the order they
 /// first speak. Empty when there are no turns to go by.
 pub fn label(pieces: &[TimedText], turns: &[Turn]) -> Vec<SpeakerLine> {
+    label_renumbered(pieces, turns).0
+}
+
+/// [`label`], with the map from the turns' speaker numbers to the lines'.
+fn label_renumbered(pieces: &[TimedText], turns: &[Turn]) -> (Vec<SpeakerLine>, HashMap<u32, u32>) {
     if turns.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
     // Pieces with their own leading spaces (Whisper's " word") are joined
     // as they are; otherwise with a space between them.
@@ -173,7 +225,7 @@ pub fn label(pieces: &[TimedText], turns: &[Turn]) -> Vec<SpeakerLine> {
     for line in &mut lines {
         line.text = line.text.trim().to_string();
     }
-    lines
+    (lines, renumbered)
 }
 
 /// The display name of `speaker`: the name the user gave, else "Speaker N".

@@ -11,7 +11,7 @@ use tauri::AppHandle;
 use tauri_specta::Event;
 
 use crate::language_detection::{LanguageDecision, LanguageSource};
-use crate::speakers::{self, SpeakerLine};
+use crate::speakers::{self, vtt::TranscriptCue, SpeakerLine};
 use std::collections::BTreeMap;
 
 /// Database migrations for transcription history.
@@ -45,12 +45,14 @@ const ADDED_COLUMNS: &[&str] = &[
     "language_source",
     "speaker_lines",
     "speaker_names",
+    "meeting_transcript_name",
+    "meeting_transcript_cues",
 ];
 
 /// Every column a [`HistoryEntry`] is read from.
 const ENTRY_COLUMNS: &str = "id, file_name, timestamp, saved, title, transcription_text, \
     post_processed_text, post_process_prompt, post_process_requested, source_name, language, \
-    language_source, speaker_lines, speaker_names";
+    language_source, speaker_lines, speaker_names, meeting_transcript_name";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct PaginatedHistory {
@@ -93,6 +95,9 @@ pub struct HistoryEntry {
     pub speaker_lines: Option<Vec<SpeakerLine>>,
     /// Names the user gave speakers, by speaker number.
     pub speaker_names: Option<BTreeMap<u32, String>>,
+    /// The file name of the meeting transcript (e.g. a Teams .vtt) whose
+    /// speakers this entry's transcript uses, when one is attached.
+    pub meeting_transcript_name: Option<String>,
 }
 
 /// A JSON column's value, or `None` when it is empty or unreadable.
@@ -291,6 +296,7 @@ impl HistoryManager {
                 .and_then(LanguageSource::parse),
             speaker_lines: json_column(row.get("speaker_lines")?),
             speaker_names: json_column(row.get("speaker_names")?),
+            meeting_transcript_name: row.get("meeting_transcript_name")?,
         })
     }
 
@@ -325,6 +331,7 @@ impl HistoryManager {
             language_source,
             speaker_lines: None,
             speaker_names: None,
+            meeting_transcript_name: None,
         })?;
 
         self.cleanup_old_entries()?;
@@ -351,6 +358,7 @@ impl HistoryManager {
             language_source: None,
             speaker_lines: None,
             speaker_names: None,
+            meeting_transcript_name: None,
         })
     }
 
@@ -412,13 +420,18 @@ impl HistoryManager {
         post_process_prompt: Option<String>,
         language: Option<LanguageDecision>,
         speaker_lines: Option<Vec<SpeakerLine>>,
+        speaker_names: Option<BTreeMap<u32, String>>,
     ) -> Result<HistoryEntry> {
         let (language, language_source) = split_language(language);
         let speaker_lines = speaker_lines
             .map(|lines| serde_json::to_string(&lines))
             .transpose()?;
+        // A new transcript starts with the names its speakers came with.
+        let speaker_names = speaker_names
+            .filter(|names| !names.is_empty())
+            .map(|names| serde_json::to_string(&names))
+            .transpose()?;
         let conn = self.get_connection()?;
-        // A new transcript starts with default speaker names.
         let updated = conn.execute(
             "UPDATE transcription_history
              SET transcription_text = ?1,
@@ -427,8 +440,8 @@ impl HistoryManager {
                  language = ?4,
                  language_source = ?5,
                  speaker_lines = ?6,
-                 speaker_names = NULL
-             WHERE id = ?7",
+                 speaker_names = ?7
+             WHERE id = ?8",
             params![
                 transcription_text,
                 post_processed_text,
@@ -436,6 +449,7 @@ impl HistoryManager {
                 language,
                 language_source.map(LanguageSource::as_str),
                 speaker_lines,
+                speaker_names,
                 id
             ],
         )?;
@@ -675,6 +689,45 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    /// Attach meeting transcript `cues` (from the file `name`) to entry
+    /// `id`, so its transcriptions take their speakers from it; `None`
+    /// detaches it. Takes effect when the entry is next transcribed.
+    pub fn set_meeting_transcript(
+        &self,
+        id: i64,
+        transcript: Option<(String, Vec<TranscriptCue>)>,
+    ) -> Result<()> {
+        let (name, cues) = match transcript {
+            Some((name, cues)) => (Some(name), Some(serde_json::to_string(&cues)?)),
+            None => (None, None),
+        };
+        let updated = self.get_connection()?.execute(
+            "UPDATE transcription_history
+             SET meeting_transcript_name = ?1, meeting_transcript_cues = ?2
+             WHERE id = ?3",
+            params![name, cues, id],
+        )?;
+        if updated == 0 {
+            return Err(anyhow!("History entry {} not found", id));
+        }
+        Ok(())
+    }
+
+    /// The cues of entry `id`'s attached meeting transcript, if any.
+    pub fn meeting_transcript_cues(&self, id: i64) -> Result<Option<Vec<TranscriptCue>>> {
+        let cues: Option<String> = self
+            .get_connection()?
+            .query_row(
+                "SELECT meeting_transcript_cues FROM transcription_history WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        cues.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+    }
+
     /// Name speaker number `speaker` in entry `id` (an empty name goes back
     /// to "Speaker N"), and rewrite its transcript with the new name.
     pub async fn rename_speaker(
@@ -830,7 +883,9 @@ mod tests {
                 language TEXT,
                 language_source TEXT,
                 speaker_lines TEXT,
-                speaker_names TEXT
+                speaker_names TEXT,
+                meeting_transcript_name TEXT,
+                meeting_transcript_cues TEXT
             );",
         )
         .expect("create transcription_history table");

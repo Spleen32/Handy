@@ -815,6 +815,8 @@ pub fn run(cli_args: CliArgs) {
             commands::history::get_history_entries,
             commands::history::toggle_history_entry_saved,
             commands::history::rename_history_speaker,
+            commands::history::attach_meeting_transcript,
+            commands::history::detach_meeting_transcript,
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
             commands::history::retry_history_entry_transcription,

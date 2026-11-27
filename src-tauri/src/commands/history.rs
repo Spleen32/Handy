@@ -20,6 +20,47 @@ pub async fn get_history_entries(
         .map_err(|e| e.to_string())
 }
 
+/// Use the speakers of a meeting transcript file (such as a Teams .vtt) for
+/// a History entry, and transcribe it again with them.
+#[tauri::command]
+#[specta::specta]
+pub fn attach_meeting_transcript(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    jobs: State<'_, Arc<TranscriptionJobManager>>,
+    id: i64,
+    path: String,
+) -> Result<(), String> {
+    let path = PathBuf::from(path);
+    let content =
+        std::fs::read_to_string(&path).map_err(|e| format!("Couldn't read the transcript: {e}"))?;
+    let cues = crate::speakers::vtt::parse(&content).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    history_manager
+        .set_meeting_transcript(id, Some((name, cues)))
+        .map_err(|e| e.to_string())?;
+    jobs.retry(id);
+    Ok(())
+}
+
+/// Stop using a History entry's meeting transcript, and transcribe it again
+/// without it.
+#[tauri::command]
+#[specta::specta]
+pub fn detach_meeting_transcript(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    jobs: State<'_, Arc<TranscriptionJobManager>>,
+    id: i64,
+) -> Result<(), String> {
+    history_manager
+        .set_meeting_transcript(id, None)
+        .map_err(|e| e.to_string())?;
+    jobs.retry(id);
+    Ok(())
+}
+
 /// Name a speaker in a speaker-labelled History entry; an empty name goes
 /// back to "Speaker N".
 #[tauri::command]

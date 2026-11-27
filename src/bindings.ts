@@ -1002,6 +1002,30 @@ async renameHistorySpeaker(id: number, speaker: number, name: string) : Promise<
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Use the speakers of a meeting transcript file (such as a Teams .vtt) for
+ * a History entry, and transcribe it again with them.
+ */
+async attachMeetingTranscript(id: number, path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("attach_meeting_transcript", { id, path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Stop using a History entry's meeting transcript, and transcribe it again
+ * without it.
+ */
+async detachMeetingTranscript(id: number) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("detach_meeting_transcript", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getAudioFilePath(fileName: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_audio_file_path", { fileName }) };
@@ -1271,7 +1295,12 @@ speaker_lines: SpeakerLine[] | null;
 /**
  * Names the user gave speakers, by speaker number.
  */
-speaker_names: Partial<{ [key in number]: string }> | null }
+speaker_names: Partial<{ [key in number]: string }> | null; 
+/**
+ * The file name of the meeting transcript (e.g. a Teams .vtt) whose
+ * speakers this entry's transcript uses, when one is attached.
+ */
+meeting_transcript_name: string | null }
 export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
 /**
  * Result of changing keyboard implementation

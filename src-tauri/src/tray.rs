@@ -976,6 +976,7 @@ mod tests {
             language_source: None,
             speaker_lines: None,
             speaker_names: None,
+            meeting_transcript_name: None,
         }
     }
 

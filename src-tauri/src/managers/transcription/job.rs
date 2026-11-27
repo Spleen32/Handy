@@ -13,15 +13,17 @@ use super::{
 use crate::audio_toolkit::chunking::Chunker;
 use crate::engine_supervisor::EngineError;
 use crate::managers::audio::create_detector;
-use crate::speakers::{self, SpeakerLine, TimedText, Turn};
+use crate::speakers::{self, SpeakerLine, SpeakerTurns, TimedText};
+use std::collections::BTreeMap;
 
 /// A background transcription's result: its text and language, and, when
-/// speaker turns were given, its speaker-labelled lines (`text` is then those
-/// lines rendered as "Speaker N: ...").
+/// speaker turns were given, its speaker-labelled lines and the speakers'
+/// known names (`text` is then those lines rendered as "Name: ...").
 pub struct ChunkedTranscription {
     pub text: String,
     pub language: Option<super::LanguageDecision>,
     pub speaker_lines: Option<Vec<SpeakerLine>>,
+    pub speaker_names: Option<BTreeMap<u32, String>>,
 }
 
 /// The timed pieces of one chunk's transcript on the file's timeline: its
@@ -67,13 +69,13 @@ pub trait ChunkControl {
 
 impl TranscriptionManager {
     /// Transcribe `audio` chunk by chunk with the selected model, one
-    /// paragraph per chunk, or with `turns` (who spoke when), one paragraph
+    /// paragraph per chunk, or with `who` (who spoke when), one paragraph
     /// per speaker change. `None` if `control` stopped it.
     pub fn transcribe_in_chunks(
         &self,
         audio: Vec<f32>,
         control: &dyn ChunkControl,
-        turns: Option<&[Turn]>,
+        who: Option<&SpeakerTurns>,
     ) -> Result<Option<ChunkedTranscription>> {
         let started = Instant::now();
         let total = audio.len();
@@ -82,8 +84,10 @@ impl TranscriptionManager {
                 text: String::new(),
                 language: None,
                 speaker_lines: None,
+                speaker_names: None,
             }));
         }
+        let who = who.filter(|who| !who.turns.is_empty());
 
         self.touch_activity();
         self.initiate_model_load(false);
@@ -132,7 +136,7 @@ impl TranscriptionManager {
                         Err(e) => return Err(engine_error(e)),
                     }
                 };
-                if turns.is_some() {
+                if who.is_some() {
                     let ms = |samples: usize| (samples as i64) * 1000 / 16_000;
                     pieces_timed.extend(timed_pieces(&transcript, ms(done), ms(len)));
                 }
@@ -149,9 +153,9 @@ impl TranscriptionManager {
         let agreed = agreed_language(&transcripts);
         let language = setup.spoken_language(agreed.as_deref());
 
-        if let Some(turns) = turns.filter(|turns| !turns.is_empty()) {
+        if let Some(who) = who {
             let output_language = setup.output_language(&settings, agreed);
-            let mut lines = speakers::label(&pieces_timed, turns);
+            let (mut lines, names) = speakers::assign(&pieces_timed, who);
             for line in &mut lines {
                 line.text = post_process_transcription_text(
                     std::mem::take(&mut line.text),
@@ -169,9 +173,10 @@ impl TranscriptionManager {
                 started.elapsed().as_secs_f64()
             );
             return Ok(Some(ChunkedTranscription {
-                text: speakers::render(&lines, &Default::default()),
+                text: speakers::render(&lines, &names),
                 language: Some(language),
                 speaker_lines: Some(lines),
+                speaker_names: Some(names),
             }));
         }
 
@@ -203,6 +208,7 @@ impl TranscriptionManager {
             text: paragraphs.join("\n\n"),
             language: Some(language),
             speaker_lines: None,
+            speaker_names: None,
         }))
     }
 }

@@ -24,7 +24,7 @@ use crate::managers::transcription::{
     panic_payload_message, ChunkControl, ChunkedTranscription, TranscriptionManager,
 };
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
-use crate::speakers::{self, Turn};
+use crate::speakers::{self, SpeakerTurns};
 
 /// How often a waiting chunk checks whether dictation has finished.
 const DICTATION_POLL: Duration = Duration::from_millis(200);
@@ -300,10 +300,24 @@ impl TranscriptionJobManager {
         }
     }
 
-    /// Who spoke when in `samples`, when speaker labels are on: downloads
-    /// the speaker model first if needed. `None` (a plain transcript) when
-    /// they are off or anything fails.
-    fn speaker_turns(&self, samples: &[f32]) -> Option<Vec<Turn>> {
+    /// Who spoke when in entry `entry_id`'s `samples`: from its attached
+    /// meeting transcript, else (when speaker labels are on) from the speaker
+    /// model, downloading it first if needed. `None` (a plain transcript)
+    /// when neither applies or anything fails.
+    fn speaker_turns(
+        &self,
+        hm: &HistoryManager,
+        entry_id: i64,
+        samples: &[f32],
+    ) -> Option<SpeakerTurns> {
+        match hm.meeting_transcript_cues(entry_id) {
+            Ok(Some(cues)) => {
+                info!("Taking speakers from the attached meeting transcript");
+                return Some(speakers::vtt::speaker_turns(&cues));
+            }
+            Ok(None) => {}
+            Err(e) => warn!("Couldn't read the attached meeting transcript: {e}"),
+        }
         if !crate::settings::get_settings(&self.app).speaker_labels {
             return None;
         }
@@ -317,7 +331,10 @@ impl TranscriptionJobManager {
         }
         let path = mm.diarizer_path()?;
         match speakers::diarize(&path, samples) {
-            Ok(turns) if !turns.is_empty() => Some(turns),
+            Ok(turns) if !turns.is_empty() => Some(SpeakerTurns {
+                turns,
+                ..Default::default()
+            }),
             Ok(_) => {
                 warn!("No speakers found; transcribing without speaker labels");
                 None
@@ -347,8 +364,8 @@ impl TranscriptionJobManager {
             percent: Cell::new(0),
         };
         // Speaker labels are for files added from History.
-        let turns = if entry.source_name.is_some() {
-            self.speaker_turns(&samples)
+        let who = if entry.source_name.is_some() {
+            self.speaker_turns(&hm, entry.id, &samples)
         } else {
             None
         };
@@ -359,7 +376,8 @@ impl TranscriptionJobManager {
             text,
             language,
             speaker_lines,
-        }) = tm.transcribe_in_chunks(samples, &control, turns.as_deref())?
+            speaker_names,
+        }) = tm.transcribe_in_chunks(samples, &control, who.as_ref())?
         else {
             return Ok(JobEnd::Cancelled);
         };
@@ -387,6 +405,7 @@ impl TranscriptionJobManager {
             processed.post_process_prompt,
             language,
             speaker_lines,
+            speaker_names,
         )?;
         Ok(JobEnd::Finished {
             post_process_failed,
