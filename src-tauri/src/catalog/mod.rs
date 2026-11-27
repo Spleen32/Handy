@@ -371,6 +371,32 @@ pub static LANGUAGE_DETECTOR: Lazy<Option<LanguageDetectorFile>> = Lazy::new(|| 
     })
 });
 
+/// Catalog id of the speaker diarization model (who spoke when) used to label
+/// speakers in file transcripts.
+const DIARIZER_ID: &str = "diar_streaming_sortformer_4spk-v2.1";
+
+/// The speaker diarization model's file, at the package's default quant.
+pub struct DiarizerFile {
+    pub repo_id: String,
+    pub revision: String,
+    pub filename: String,
+    pub size_bytes: u64,
+}
+
+pub static DIARIZER: Lazy<Option<DiarizerFile>> = Lazy::new(|| {
+    let model = ROOT
+        .models
+        .iter()
+        .find(|m| m.id == DIARIZER_ID && m.role == "diarize")?;
+    let file = model.default_file()?;
+    Some(DiarizerFile {
+        repo_id: model.repository.clone(),
+        revision: model.revision.clone(),
+        filename: file.filename.clone(),
+        size_bytes: file.size,
+    })
+});
+
 /// A mirror copy of a catalog model's file, with the expected content hash for
 /// end-to-end verification. Mirrors are untrusted bit-pipes: the sha256 here
 /// (from the catalog compiled into the binary) is the trust anchor.
@@ -509,6 +535,14 @@ mod tests {
         assert!(detector.filename.ends_with(".gguf"));
         assert!(detector.labels.iter().any(|l| l == "en"));
         assert!(detector.labels.iter().any(|l| l == "iw"));
+    }
+
+    #[test]
+    fn names_a_diarizer() {
+        let diarizer = DIARIZER.as_ref().expect("catalog has the diarizer");
+        assert!(diarizer.filename.ends_with(".gguf"));
+        assert!(!diarizer.filename.contains('/'));
+        assert!(diarizer.size_bytes > 0);
     }
 
     #[test]

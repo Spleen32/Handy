@@ -19,10 +19,12 @@ use tauri_specta::Event;
 use crate::actions::process_transcription_output;
 use crate::audio_toolkit::{decode_audio_file, read_wav_samples, save_wav_file};
 use crate::managers::history::{HistoryEntry, HistoryManager};
+use crate::managers::model::ModelManager;
 use crate::managers::transcription::{
-    panic_payload_message, ChunkControl, Transcription, TranscriptionManager,
+    panic_payload_message, ChunkControl, ChunkedTranscription, TranscriptionManager,
 };
 use crate::notices::{self, Notice, NoticeCode, NoticeSource};
+use crate::speakers::{self, Turn};
 
 /// How often a waiting chunk checks whether dictation has finished.
 const DICTATION_POLL: Duration = Duration::from_millis(200);
@@ -298,6 +300,35 @@ impl TranscriptionJobManager {
         }
     }
 
+    /// Who spoke when in `samples`, when speaker labels are on: downloads
+    /// the speaker model first if needed. `None` (a plain transcript) when
+    /// they are off or anything fails.
+    fn speaker_turns(&self, samples: &[f32]) -> Option<Vec<Turn>> {
+        if !crate::settings::get_settings(&self.app).speaker_labels {
+            return None;
+        }
+        let mm = Arc::clone(&self.app.state::<Arc<ModelManager>>());
+        if mm.diarizer_path().is_none() {
+            info!("Downloading the speaker model for speaker labels");
+            if let Err(e) = tauri::async_runtime::block_on(mm.download_diarizer()) {
+                warn!("Speaker model download failed; transcribing without speaker labels: {e}");
+                return None;
+            }
+        }
+        let path = mm.diarizer_path()?;
+        match speakers::diarize(&path, samples) {
+            Ok(turns) if !turns.is_empty() => Some(turns),
+            Ok(_) => {
+                warn!("No speakers found; transcribing without speaker labels");
+                None
+            }
+            Err(e) => {
+                warn!("Speaker detection failed; transcribing without speaker labels: {e}");
+                None
+            }
+        }
+    }
+
     fn run_job(&self, entry_id: i64, cancelled: &AtomicBool) -> Result<JobEnd> {
         let hm = Arc::clone(&self.app.state::<Arc<HistoryManager>>());
         let tm = Arc::clone(&self.app.state::<Arc<TranscriptionManager>>());
@@ -315,7 +346,20 @@ impl TranscriptionJobManager {
             cancelled,
             percent: Cell::new(0),
         };
-        let Some(Transcription { text, language }) = tm.transcribe_in_chunks(samples, &control)?
+        // Speaker labels are for files added from History.
+        let turns = if entry.source_name.is_some() {
+            self.speaker_turns(&samples)
+        } else {
+            None
+        };
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(JobEnd::Cancelled);
+        }
+        let Some(ChunkedTranscription {
+            text,
+            language,
+            speaker_lines,
+        }) = tm.transcribe_in_chunks(samples, &control, turns.as_deref())?
         else {
             return Ok(JobEnd::Cancelled);
         };
@@ -342,6 +386,7 @@ impl TranscriptionJobManager {
             processed.post_processed_text,
             processed.post_process_prompt,
             language,
+            speaker_lines,
         )?;
         Ok(JobEnd::Finished {
             post_process_failed,

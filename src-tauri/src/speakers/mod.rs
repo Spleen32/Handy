@@ -1,0 +1,313 @@
+//! Speaker labels for file transcripts: who spoke when (diarization, with the
+//! Sortformer model loaded in Handy's process on CPU), matched to the
+//! transcript's timed words to make lines like "Speaker 1: ...".
+
+use anyhow::{anyhow, Result};
+use log::info;
+use serde::{Deserialize, Serialize};
+use specta::Type;
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use std::time::Instant;
+
+use transcribe_cpp::{
+    Backend, DiarizeExtension, DiarizeOptions, DiarizeSessionOptions, Model, ModelOptions,
+    SortformerDiarizeOptions, SortformerPreset,
+};
+
+use crate::audio_toolkit::cpu_engine::init_cpu_backends;
+
+/// A piece of transcript text (usually one word) with its place on the
+/// recording's timeline, in milliseconds from the start of the file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimedText {
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+    pub text: String,
+}
+
+/// One stretch of time in which one speaker talks. `speaker` is 1-based.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turn {
+    pub t0_ms: i64,
+    pub t1_ms: i64,
+    pub speaker: u32,
+}
+
+/// One line of a speaker-labelled transcript: what one speaker said before
+/// someone else spoke. `speaker` is 1-based, numbered in order of first
+/// appearance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
+pub struct SpeakerLine {
+    pub speaker: u32,
+    /// When the line starts, in milliseconds from the start of the file.
+    pub start_ms: i64,
+    pub text: String,
+}
+
+/// Who spoke when in 16 kHz mono `pcm`, using the diarization model at
+/// `model_path`. Turns come back sorted by start time.
+pub fn diarize(model_path: &Path, pcm: &[f32]) -> Result<Vec<Turn>> {
+    init_cpu_backends()?;
+    let started = Instant::now();
+    let model = Model::load_with(
+        model_path,
+        &ModelOptions {
+            backend: Backend::Cpu,
+            device: None,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| anyhow!("Failed to load the speaker model: {e}"))?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8) as i32)
+        .unwrap_or(0);
+    let mut session = model
+        .diarize_session_with(&DiarizeSessionOptions { n_threads: threads })
+        .map_err(|e| anyhow!("Model is not a speaker model: {e}"))?;
+    let options = DiarizeOptions {
+        family: Some(DiarizeExtension::Sortformer(SortformerDiarizeOptions {
+            // The offline operating point: it hears ~30 s ahead, which a
+            // whole file allows.
+            preset: Some(SortformerPreset::VeryHighLatency),
+        })),
+    };
+    let segments = session
+        .run(pcm, &options)
+        .map_err(|e| anyhow!("Speaker detection failed: {e}"))?;
+    let mut turns: Vec<Turn> = segments
+        .into_iter()
+        .filter(|s| s.t1_ms > s.t0_ms && s.speaker_id > 0)
+        .map(|s| Turn {
+            t0_ms: s.t0_ms,
+            t1_ms: s.t1_ms,
+            speaker: s.speaker_id as u32,
+        })
+        .collect();
+    turns.sort_by_key(|t| (t.t0_ms, t.t1_ms));
+    info!(
+        "Found {} speaker turns in {:.1}s of audio in {:.1}s",
+        turns.len(),
+        pcm.len() as f64 / 16_000.0,
+        started.elapsed().as_secs_f64()
+    );
+    Ok(turns)
+}
+
+/// The speaker heard most during `[t0, t1]`, or `None` when nobody is.
+fn speaker_during(turns: &[Turn], t0: i64, t1: i64) -> Option<u32> {
+    let mut heard: HashMap<u32, i64> = HashMap::new();
+    for turn in turns {
+        let overlap = t1.min(turn.t1_ms) - t0.max(turn.t0_ms);
+        // A zero-length word still counts when it sits inside a turn.
+        if overlap > 0 || (t0 == t1 && turn.t0_ms <= t0 && t0 <= turn.t1_ms) {
+            *heard.entry(turn.speaker).or_default() += overlap.max(1);
+        }
+    }
+    heard
+        .into_iter()
+        .max_by_key(|&(speaker, ms)| (ms, std::cmp::Reverse(speaker)))
+        .map(|(speaker, _)| speaker)
+}
+
+/// The speaker whose turn is closest in time to `[t0, t1]`.
+fn nearest_speaker(turns: &[Turn], t0: i64, t1: i64) -> Option<u32> {
+    turns
+        .iter()
+        .min_by_key(|turn| {
+            if turn.t1_ms < t0 {
+                t0 - turn.t1_ms
+            } else if turn.t0_ms > t1 {
+                turn.t0_ms - t1
+            } else {
+                0
+            }
+        })
+        .map(|turn| turn.speaker)
+}
+
+/// Give each timed piece of text a speaker, and join runs of the same
+/// speaker into lines. Speakers are renumbered 1, 2, 3… in the order they
+/// first speak. Empty when there are no turns to go by.
+pub fn label(pieces: &[TimedText], turns: &[Turn]) -> Vec<SpeakerLine> {
+    if turns.is_empty() {
+        return Vec::new();
+    }
+    // Pieces with their own leading spaces (Whisper's " word") are joined
+    // as they are; otherwise with a space between them.
+    let spaced = pieces
+        .iter()
+        .any(|p| p.text.starts_with(char::is_whitespace));
+
+    let mut renumbered: HashMap<u32, u32> = HashMap::new();
+    let mut lines: Vec<SpeakerLine> = Vec::new();
+    let mut previous: Option<u32> = None;
+    for piece in pieces {
+        if piece.text.trim().is_empty() {
+            continue;
+        }
+        // In a pause, the last speaker is still talking until someone
+        // else is heard.
+        let model_speaker = speaker_during(turns, piece.t0_ms, piece.t1_ms)
+            .or(previous)
+            .or_else(|| nearest_speaker(turns, piece.t0_ms, piece.t1_ms))
+            .unwrap_or(1);
+        previous = Some(model_speaker);
+        let next = renumbered.len() as u32 + 1;
+        let speaker = *renumbered.entry(model_speaker).or_insert(next);
+
+        match lines.last_mut() {
+            Some(line) if line.speaker == speaker => {
+                if !spaced {
+                    line.text.push(' ');
+                }
+                line.text.push_str(&piece.text);
+            }
+            _ => lines.push(SpeakerLine {
+                speaker,
+                start_ms: piece.t0_ms,
+                text: piece.text.clone(),
+            }),
+        }
+    }
+    for line in &mut lines {
+        line.text = line.text.trim().to_string();
+    }
+    lines
+}
+
+/// The display name of `speaker`: the name the user gave, else "Speaker N".
+pub fn speaker_name(names: &BTreeMap<u32, String>, speaker: u32) -> String {
+    names
+        .get(&speaker)
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Speaker {speaker}"))
+}
+
+/// The transcript as text, one "Name: words" paragraph per line.
+pub fn render(lines: &[SpeakerLine], names: &BTreeMap<u32, String>) -> String {
+    lines
+        .iter()
+        .filter(|line| !line.text.is_empty())
+        .map(|line| format!("{}: {}", speaker_name(names, line.speaker), line.text))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(t0_ms: i64, t1_ms: i64, text: &str) -> TimedText {
+        TimedText {
+            t0_ms,
+            t1_ms,
+            text: text.to_string(),
+        }
+    }
+
+    fn turn(t0_ms: i64, t1_ms: i64, speaker: u32) -> Turn {
+        Turn {
+            t0_ms,
+            t1_ms,
+            speaker,
+        }
+    }
+
+    /// Runs the real speaker model on a recording. Opt in with
+    /// `HANDY_DIARIZER_MODEL` (a Sortformer .gguf) and `HANDY_DIARIZE_WAV`
+    /// (16 kHz mono WAV), then `cargo test diarizes_a_real_recording -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn diarizes_a_real_recording() {
+        let model = std::env::var("HANDY_DIARIZER_MODEL").expect("HANDY_DIARIZER_MODEL");
+        let wav = std::env::var("HANDY_DIARIZE_WAV").expect("HANDY_DIARIZE_WAV");
+        let pcm = crate::audio_toolkit::read_wav_samples(&wav).expect("read wav");
+        let turns = diarize(Path::new(&model), &pcm).expect("diarize");
+        for t in &turns {
+            println!("{:>7} - {:>7} ms  speaker {}", t.t0_ms, t.t1_ms, t.speaker);
+        }
+        assert!(!turns.is_empty());
+    }
+
+    #[test]
+    fn words_go_to_whoever_is_speaking() {
+        let pieces = [
+            word(0, 400, " Hello"),
+            word(400, 900, " there."),
+            word(1200, 1500, " Hi,"),
+            word(1500, 1900, " Dana."),
+        ];
+        let turns = [turn(0, 1000, 3), turn(1100, 2000, 1)];
+        let lines = label(&pieces, &turns);
+        assert_eq!(
+            lines,
+            vec![
+                SpeakerLine {
+                    speaker: 1,
+                    start_ms: 0,
+                    text: "Hello there.".into()
+                },
+                SpeakerLine {
+                    speaker: 2,
+                    start_ms: 1200,
+                    text: "Hi, Dana.".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_word_in_a_pause_stays_with_the_last_speaker() {
+        let pieces = [word(0, 500, " Yes"), word(2000, 2300, " okay")];
+        let turns = [turn(0, 600, 2), turn(5000, 6000, 1)];
+        let lines = label(&pieces, &turns);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text, "Yes okay");
+    }
+
+    #[test]
+    fn a_word_spanning_two_turns_goes_to_the_one_heard_longer() {
+        let pieces = [word(900, 1300, " overlap")];
+        let turns = [turn(0, 1000, 1), turn(1000, 2000, 2)];
+        // 100 ms of speaker 1, 300 ms of speaker 2: renumbered to 1 as the
+        // first to speak in the transcript.
+        let lines = label(&pieces, &turns);
+        assert_eq!(lines[0].speaker, 1);
+        assert_eq!(speaker_during(&turns, 900, 1300), Some(2));
+    }
+
+    #[test]
+    fn pieces_without_leading_spaces_are_joined_with_spaces() {
+        let pieces = [word(0, 100, "good"), word(100, 200, "morning")];
+        let lines = label(&pieces, &[turn(0, 300, 1)]);
+        assert_eq!(lines[0].text, "good morning");
+    }
+
+    #[test]
+    fn no_turns_means_no_labels() {
+        assert!(label(&[word(0, 100, " hi")], &[]).is_empty());
+    }
+
+    #[test]
+    fn render_uses_given_names_and_falls_back() {
+        let lines = vec![
+            SpeakerLine {
+                speaker: 1,
+                start_ms: 0,
+                text: "Hi.".into(),
+            },
+            SpeakerLine {
+                speaker: 2,
+                start_ms: 900,
+                text: "Hello.".into(),
+            },
+        ];
+        let mut names = BTreeMap::new();
+        names.insert(1, "Dana".to_string());
+        names.insert(2, "  ".to_string());
+        assert_eq!(render(&lines, &names), "Dana: Hi.\n\nSpeaker 2: Hello.");
+    }
+}

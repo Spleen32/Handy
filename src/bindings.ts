@@ -407,6 +407,14 @@ async changeLongFormChunkingSetting(enabled: boolean) : Promise<Result<null, str
     else return { status: "error", error: e  as any };
 }
 },
+async changeSpeakerLabelsSetting(enabled: boolean) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("change_speaker_labels_setting", { enabled }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async changeVadBackendSetting(backend: VadBackend) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("change_vad_backend_setting", { backend }) };
@@ -727,6 +735,25 @@ async downloadLanguageDetector() : Promise<Result<null, string>> {
 async isLanguageDetectorDownloaded() : Promise<boolean> {
     return await TAURI_INVOKE("is_language_detector_downloaded");
 },
+/**
+ * Download the speaker diarization model. Progress, completion,
+ * cancellation and failure use the model download events under
+ * `DIARIZER_ID`.
+ */
+async downloadDiarizer() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("download_diarizer") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether the speaker diarization model is on disk.
+ */
+async isDiarizerDownloaded() : Promise<boolean> {
+    return await TAURI_INVOKE("is_diarizer_downloaded");
+},
 async deleteModel(modelId: string) : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("delete_model", { modelId }) };
@@ -963,6 +990,18 @@ async toggleHistoryEntrySaved(id: number) : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Name a speaker in a speaker-labelled History entry; an empty name goes
+ * back to "Speaker N".
+ */
+async renameHistorySpeaker(id: number, speaker: number, name: string) : Promise<Result<HistoryEntry, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("rename_history_speaker", { id, speaker, name }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async getAudioFilePath(fileName: string) : Promise<Result<string, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_audio_file_path", { fileName }) };
@@ -1023,10 +1062,8 @@ async updateRecordingRetentionPeriod(period: string) : Promise<Result<null, stri
 }
 },
 /**
- * Checks if the Mac is a laptop by detecting battery presence
- * 
- * This uses pmset to check for battery information.
- * Returns true if a battery is detected (laptop), false otherwise (desktop)
+ * Stub implementation for non-macOS platforms
+ * Always returns false since laptop detection is macOS-specific
  */
 async isLaptop() : Promise<Result<boolean, string>> {
     try {
@@ -1159,7 +1196,12 @@ vad_backend?: VadBackend;
  * degrades on long audio. Independent of `vad_enabled`, which only
  * decides whether silence is dropped from recordings.
  */
-long_form_chunking?: boolean; language_detection?: LanguageDetectionMode; 
+long_form_chunking?: boolean; 
+/**
+ * Label who speaks when ("Speaker 1: ...") in transcripts of files
+ * added from History. Needs the speaker diarization model.
+ */
+speaker_labels?: boolean; language_detection?: LanguageDetectionMode; 
 /**
  * Seconds of speech the language detector hears (debug). Read through
  * [`AppSettings::language_detection_window_samples`], which clamps it.
@@ -1221,7 +1263,15 @@ language: string | null;
 /**
  * How that language was chosen; `None` before it was recorded.
  */
-language_source: LanguageSource | null }
+language_source: LanguageSource | null; 
+/**
+ * Who said what, when the transcript has speaker labels.
+ */
+speaker_lines: SpeakerLine[] | null; 
+/**
+ * Names the user gave speakers, by speaker number.
+ */
+speaker_names: Partial<{ [key in number]: string }> | null }
 export type HistoryUpdatePayload = { action: "added"; entry: HistoryEntry } | { action: "updated"; entry: HistoryEntry } | { action: "deleted"; id: number } | { action: "toggled"; id: number }
 /**
  * Result of changing keyboard implementation
@@ -1467,6 +1517,16 @@ export type ShortcutActivation =
 "hold_or_toggle"
 export type ShortcutBinding = { id: string; name: string; description: string; default_binding: string; current_binding: string }
 export type SoundTheme = "marimba" | "pop" | "custom"
+/**
+ * One line of a speaker-labelled transcript: what one speaker said before
+ * someone else spoke. `speaker` is 1-based, numbered in order of first
+ * appearance.
+ */
+export type SpeakerLine = { speaker: number; 
+/**
+ * When the line starts, in milliseconds from the start of the file.
+ */
+start_ms: number; text: string }
 /**
  * Phase of the streaming overlay card, emitted to drive its UI state.
  */

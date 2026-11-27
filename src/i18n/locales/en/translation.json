@@ -594,6 +594,11 @@
         "title": "Voice Activity Detection",
         "description": "Filter silence from recordings. Streaming-capable models use a longer VAD tail; disabling VAD records raw audio."
       },
+      "speakerLabels": {
+        "title": "Speaker Labels for Files",
+        "description": "When you transcribe a file from History, label who is speaking (\"Speaker 1: ...\"). Tells apart up to 4 voices. Downloads a speaker model the first time. Runs on this computer.",
+        "notDownloaded": "Speaker model not downloaded"
+      },
       "longFormChunking": {
         "title": "Long Audio Chunking",
         "description": "Splits long recordings at pauses before transcribing, which typically improves transcription performance. Transcribed files and long re-transcriptions are always split."
@@ -715,6 +720,12 @@
       "readingFile": "Reading file...",
       "showMore": "Show more",
       "showLess": "Show less",
+      "speakers": {
+        "label": "Speakers:",
+        "defaultName": "Speaker {{number}}",
+        "rename": "Rename {{name}}",
+        "renameError": "Couldn't rename the speaker."
+      },
       "dropTitle": "Drop to transcribe",
       "dropDescription": "It'll show up in History."
     },

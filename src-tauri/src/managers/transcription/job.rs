@@ -8,11 +8,44 @@ use transcribe_cpp::Transcript;
 
 use super::{
     agreed_language, engine_error, post_process_transcription_text, real_time_factor, BatchContext,
-    Transcription, TranscriptionManager,
+    TranscriptionManager,
 };
 use crate::audio_toolkit::chunking::Chunker;
 use crate::engine_supervisor::EngineError;
 use crate::managers::audio::create_detector;
+use crate::speakers::{self, SpeakerLine, TimedText, Turn};
+
+/// A background transcription's result: its text and language, and, when
+/// speaker turns were given, its speaker-labelled lines (`text` is then those
+/// lines rendered as "Speaker N: ...").
+pub struct ChunkedTranscription {
+    pub text: String,
+    pub language: Option<super::LanguageDecision>,
+    pub speaker_lines: Option<Vec<SpeakerLine>>,
+}
+
+/// The timed pieces of one chunk's transcript on the file's timeline: its
+/// words, else its segments, else the whole chunk.
+fn timed_pieces(t: &Transcript, offset_ms: i64, len_ms: i64) -> Vec<TimedText> {
+    let shift = |t0: i64, t1: i64, text: &str| TimedText {
+        t0_ms: offset_ms + t0,
+        t1_ms: offset_ms + t1.max(t0),
+        text: text.to_string(),
+    };
+    if !t.words.is_empty() {
+        t.words
+            .iter()
+            .map(|w| shift(w.t0_ms, w.t1_ms, &w.text))
+            .collect()
+    } else if !t.segments.is_empty() {
+        t.segments
+            .iter()
+            .map(|s| shift(s.t0_ms, s.t1_ms, &s.text))
+            .collect()
+    } else {
+        vec![shift(0, len_ms, &t.text)]
+    }
+}
 
 /// Tries per chunk when a dictation's cancel interrupts it.
 const MAX_CHUNK_ATTEMPTS: usize = 3;
@@ -34,18 +67,21 @@ pub trait ChunkControl {
 
 impl TranscriptionManager {
     /// Transcribe `audio` chunk by chunk with the selected model, one
-    /// paragraph per chunk. `None` if `control` stopped it.
+    /// paragraph per chunk, or with `turns` (who spoke when), one paragraph
+    /// per speaker change. `None` if `control` stopped it.
     pub fn transcribe_in_chunks(
         &self,
         audio: Vec<f32>,
         control: &dyn ChunkControl,
-    ) -> Result<Option<Transcription>> {
+        turns: Option<&[Turn]>,
+    ) -> Result<Option<ChunkedTranscription>> {
         let started = Instant::now();
         let total = audio.len();
         if total == 0 {
-            return Ok(Some(Transcription {
+            return Ok(Some(ChunkedTranscription {
                 text: String::new(),
                 language: None,
+                speaker_lines: None,
             }));
         }
 
@@ -65,6 +101,7 @@ impl TranscriptionManager {
         let mut pieces = audio.chunks(FEED_SAMPLES);
 
         let mut transcripts: Vec<Transcript> = Vec::new();
+        let mut pieces_timed: Vec<TimedText> = Vec::new();
         let mut done = 0;
         control.progress(done, total);
         loop {
@@ -95,6 +132,10 @@ impl TranscriptionManager {
                         Err(e) => return Err(engine_error(e)),
                     }
                 };
+                if turns.is_some() {
+                    let ms = |samples: usize| (samples as i64) * 1000 / 16_000;
+                    pieces_timed.extend(timed_pieces(&transcript, ms(done), ms(len)));
+                }
                 transcripts.push(transcript);
                 done += len;
                 control.progress(done, total);
@@ -105,7 +146,35 @@ impl TranscriptionManager {
         }
 
         debug!("Transcribed {} chunks in the background", transcripts.len());
-        let language = setup.spoken_language(agreed_language(&transcripts).as_deref());
+        let agreed = agreed_language(&transcripts);
+        let language = setup.spoken_language(agreed.as_deref());
+
+        if let Some(turns) = turns.filter(|turns| !turns.is_empty()) {
+            let output_language = setup.output_language(&settings, agreed);
+            let mut lines = speakers::label(&pieces_timed, turns);
+            for line in &mut lines {
+                line.text = post_process_transcription_text(
+                    std::mem::take(&mut line.text),
+                    &settings,
+                    setup.custom_words_prompted(),
+                    &output_language,
+                    &setup.languages,
+                );
+            }
+            lines.retain(|line| !line.text.trim().is_empty());
+            info!(
+                "Labelled {:.1}s of audio as {} speaker lines in {:.1}s",
+                total as f64 / 16_000.0,
+                lines.len(),
+                started.elapsed().as_secs_f64()
+            );
+            return Ok(Some(ChunkedTranscription {
+                text: speakers::render(&lines, &Default::default()),
+                language: Some(language),
+                speaker_lines: Some(lines),
+            }));
+        }
+
         let paragraphs: Vec<String> = transcripts
             .into_iter()
             .map(|t| {
@@ -130,9 +199,10 @@ impl TranscriptionManager {
             elapsed_secs,
             real_time_factor(audio_secs, elapsed_secs)
         );
-        Ok(Some(Transcription {
+        Ok(Some(ChunkedTranscription {
             text: paragraphs.join("\n\n"),
             language: Some(language),
+            speaker_lines: None,
         }))
     }
 }

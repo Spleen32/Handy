@@ -20,6 +20,22 @@ pub async fn get_history_entries(
         .map_err(|e| e.to_string())
 }
 
+/// Name a speaker in a speaker-labelled History entry; an empty name goes
+/// back to "Speaker N".
+#[tauri::command]
+#[specta::specta]
+pub async fn rename_history_speaker(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    speaker: u32,
+    name: String,
+) -> Result<HistoryEntry, String> {
+    history_manager
+        .rename_speaker(id, speaker, name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn toggle_history_entry_saved(

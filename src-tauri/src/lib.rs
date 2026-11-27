@@ -27,6 +27,7 @@ mod secure_input;
 mod settings;
 mod shortcut;
 mod signal_handle;
+mod speakers;
 mod system_languages;
 mod transcription_coordinator;
 mod transcription_hook;
@@ -738,6 +739,7 @@ pub fn run(cli_args: CliArgs) {
             shortcut::change_lazy_stream_close_setting,
             shortcut::change_vad_enabled_setting,
             shortcut::change_long_form_chunking_setting,
+            shortcut::change_speaker_labels_setting,
             shortcut::change_vad_backend_setting,
             shortcut::change_filler_word_removal_enabled_setting,
             shortcut::change_chinese_script_setting,
@@ -777,6 +779,8 @@ pub fn run(cli_args: CliArgs) {
             commands::models::download_model,
             commands::models::download_language_detector,
             commands::models::is_language_detector_downloaded,
+            commands::models::download_diarizer,
+            commands::models::is_diarizer_downloaded,
             commands::models::delete_model,
             commands::models::get_retired_models,
             commands::models::delete_retired_model,
@@ -810,6 +814,7 @@ pub fn run(cli_args: CliArgs) {
             commands::transcription::unload_model_manually,
             commands::history::get_history_entries,
             commands::history::toggle_history_entry_saved,
+            commands::history::rename_history_speaker,
             commands::history::get_audio_file_path,
             commands::history::delete_history_entry,
             commands::history::retry_history_entry_transcription,

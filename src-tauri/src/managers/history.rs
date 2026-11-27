@@ -11,6 +11,8 @@ use tauri::AppHandle;
 use tauri_specta::Event;
 
 use crate::language_detection::{LanguageDecision, LanguageSource};
+use crate::speakers::{self, SpeakerLine};
+use std::collections::BTreeMap;
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -37,12 +39,18 @@ static MIGRATIONS: &[M] = &[
 
 /// Nullable columns added outside [`MIGRATIONS`]; see
 /// [`HistoryManager::apply_migrations`].
-const ADDED_COLUMNS: &[&str] = &["source_name", "language", "language_source"];
+const ADDED_COLUMNS: &[&str] = &[
+    "source_name",
+    "language",
+    "language_source",
+    "speaker_lines",
+    "speaker_names",
+];
 
 /// Every column a [`HistoryEntry`] is read from.
 const ENTRY_COLUMNS: &str = "id, file_name, timestamp, saved, title, transcription_text, \
     post_processed_text, post_process_prompt, post_process_requested, source_name, language, \
-    language_source";
+    language_source, speaker_lines, speaker_names";
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type)]
 pub struct PaginatedHistory {
@@ -81,6 +89,15 @@ pub struct HistoryEntry {
     pub language: Option<String>,
     /// How that language was chosen; `None` before it was recorded.
     pub language_source: Option<LanguageSource>,
+    /// Who said what, when the transcript has speaker labels.
+    pub speaker_lines: Option<Vec<SpeakerLine>>,
+    /// Names the user gave speakers, by speaker number.
+    pub speaker_names: Option<BTreeMap<u32, String>>,
+}
+
+/// A JSON column's value, or `None` when it is empty or unreadable.
+fn json_column<T: serde::de::DeserializeOwned>(value: Option<String>) -> Option<T> {
+    value.and_then(|json| serde_json::from_str(&json).ok())
 }
 
 pub struct HistoryManager {
@@ -272,6 +289,8 @@ impl HistoryManager {
                 .get::<_, Option<String>>("language_source")?
                 .as_deref()
                 .and_then(LanguageSource::parse),
+            speaker_lines: json_column(row.get("speaker_lines")?),
+            speaker_names: json_column(row.get("speaker_names")?),
         })
     }
 
@@ -304,6 +323,8 @@ impl HistoryManager {
             source_name: None,
             language,
             language_source,
+            speaker_lines: None,
+            speaker_names: None,
         })?;
 
         self.cleanup_old_entries()?;
@@ -328,6 +349,8 @@ impl HistoryManager {
             source_name: Some(source_name),
             language: None,
             language_source: None,
+            speaker_lines: None,
+            speaker_names: None,
         })
     }
 
@@ -388,23 +411,31 @@ impl HistoryManager {
         post_processed_text: Option<String>,
         post_process_prompt: Option<String>,
         language: Option<LanguageDecision>,
+        speaker_lines: Option<Vec<SpeakerLine>>,
     ) -> Result<HistoryEntry> {
         let (language, language_source) = split_language(language);
+        let speaker_lines = speaker_lines
+            .map(|lines| serde_json::to_string(&lines))
+            .transpose()?;
         let conn = self.get_connection()?;
+        // A new transcript starts with default speaker names.
         let updated = conn.execute(
             "UPDATE transcription_history
              SET transcription_text = ?1,
                  post_processed_text = ?2,
                  post_process_prompt = ?3,
                  language = ?4,
-                 language_source = ?5
-             WHERE id = ?6",
+                 language_source = ?5,
+                 speaker_lines = ?6,
+                 speaker_names = NULL
+             WHERE id = ?7",
             params![
                 transcription_text,
                 post_processed_text,
                 post_process_prompt,
                 language,
                 language_source.map(LanguageSource::as_str),
+                speaker_lines,
                 id
             ],
         )?;
@@ -644,6 +675,53 @@ impl HistoryManager {
         Ok(entry)
     }
 
+    /// Name speaker number `speaker` in entry `id` (an empty name goes back
+    /// to "Speaker N"), and rewrite its transcript with the new name.
+    pub async fn rename_speaker(
+        &self,
+        id: i64,
+        speaker: u32,
+        name: String,
+    ) -> Result<HistoryEntry> {
+        let entry = self
+            .get_entry_by_id(id)
+            .await?
+            .ok_or_else(|| anyhow!("History entry {} not found", id))?;
+        let lines = entry
+            .speaker_lines
+            .ok_or_else(|| anyhow!("History entry {} has no speaker labels", id))?;
+        let mut names = entry.speaker_names.unwrap_or_default();
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            names.remove(&speaker);
+        } else {
+            names.insert(speaker, name);
+        }
+        let text = speakers::render(&lines, &names);
+
+        let conn = self.get_connection()?;
+        conn.execute(
+            "UPDATE transcription_history
+             SET transcription_text = ?1, speaker_names = ?2
+             WHERE id = ?3",
+            params![text, serde_json::to_string(&names)?, id],
+        )?;
+        let entry = conn.query_row(
+            &format!("SELECT {ENTRY_COLUMNS} FROM transcription_history WHERE id = ?1"),
+            params![id],
+            Self::map_history_entry,
+        )?;
+        debug!("Renamed speaker {} in history entry {}", speaker, id);
+        if let Err(e) = (HistoryUpdatePayload::Updated {
+            entry: entry.clone(),
+        })
+        .emit(&self.app_handle)
+        {
+            error!("Failed to emit history-updated event: {}", e);
+        }
+        Ok(entry)
+    }
+
     pub async fn toggle_saved_status(&self, id: i64) -> Result<()> {
         let conn = self.get_connection()?;
 
@@ -750,7 +828,9 @@ mod tests {
                 post_process_requested BOOLEAN NOT NULL DEFAULT 0,
                 source_name TEXT,
                 language TEXT,
-                language_source TEXT
+                language_source TEXT,
+                speaker_lines TEXT,
+                speaker_names TEXT
             );",
         )
         .expect("create transcription_history table");

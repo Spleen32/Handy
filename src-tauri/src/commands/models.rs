@@ -1,4 +1,6 @@
-use crate::managers::model::{ModelInfo, ModelManager, RetiredModel, LANGUAGE_DETECTOR_ID};
+use crate::managers::model::{
+    ModelInfo, ModelManager, RetiredModel, DIARIZER_ID, LANGUAGE_DETECTOR_ID,
+};
 use crate::managers::transcription::{ModelStateEvent, TranscriptionManager};
 use crate::notices::{self, NoticeSource};
 use crate::settings::{get_settings, write_settings, ModelUnloadTimeout};
@@ -59,6 +61,36 @@ pub async fn download_model(
         );
     }
 
+    result
+}
+
+/// Whether the speaker diarization model is on disk.
+#[tauri::command]
+#[specta::specta]
+pub fn is_diarizer_downloaded(model_manager: State<'_, Arc<ModelManager>>) -> bool {
+    model_manager.diarizer_path().is_some()
+}
+
+/// Download the speaker diarization model. Progress, completion,
+/// cancellation and failure use the model download events under
+/// `DIARIZER_ID`.
+#[tauri::command]
+#[specta::specta]
+pub async fn download_diarizer(
+    app_handle: AppHandle,
+    model_manager: State<'_, Arc<ModelManager>>,
+) -> Result<(), String> {
+    let result = model_manager
+        .download_diarizer()
+        .await
+        .map_err(|e| e.to_string());
+    if let Err(ref error) = result {
+        error!("Speaker model download failed: {}", error);
+        let _ = app_handle.emit(
+            "model-download-failed",
+            serde_json::json!({ "model_id": DIARIZER_ID, "error": error }),
+        );
+    }
     result
 }
 

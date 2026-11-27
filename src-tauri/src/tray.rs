@@ -974,6 +974,8 @@ mod tests {
             source_name: None,
             language: None,
             language_source: None,
+            speaker_lines: None,
+            speaker_names: None,
         }
     }
 
