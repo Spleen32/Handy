@@ -37,15 +37,38 @@ pub struct Turn {
     pub speaker: u32,
 }
 
-/// One line of a speaker-labelled transcript: what one speaker said before
-/// someone else spoke. `speaker` is 1-based, numbered in order of first
-/// appearance.
+/// One line of a speaker-labelled transcript: a caption-sized stretch of
+/// one speaker's talk. Consecutive lines of one speaker read as one
+/// paragraph. `speaker` is 1-based, numbered in order of first appearance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct SpeakerLine {
     pub speaker: u32,
     /// When the line starts, in milliseconds from the start of the file.
     pub start_ms: i64,
+    /// When it ends; 0 for lines saved before end times were kept.
+    #[serde(default)]
+    pub end_ms: i64,
     pub text: String,
+}
+
+/// A pause longer than this starts a new line.
+const LINE_PAUSE_MS: i64 = 1500;
+/// A line this long ends at the next sentence end…
+const LINE_SENTENCE_MS: i64 = 6000;
+/// …and one this long ends at the next word.
+const LINE_MAX_MS: i64 = 15000;
+
+/// Whether `piece`, by the same speaker, continues `line` rather than
+/// starting a new one.
+fn continues(line: &SpeakerLine, piece: &TimedText) -> bool {
+    let long = piece.t0_ms - line.start_ms;
+    let sentence_ended = line
+        .text
+        .trim_end()
+        .ends_with(['.', '?', '!', '\u{3002}', '\u{ff1f}', '\u{ff01}']);
+    piece.t0_ms - line.end_ms <= LINE_PAUSE_MS
+        && long < LINE_MAX_MS
+        && !(long >= LINE_SENTENCE_MS && sentence_ended)
 }
 
 /// Who spoke when, with the speakers' names when known.
@@ -210,15 +233,17 @@ fn label_renumbered(pieces: &[TimedText], turns: &[Turn]) -> (Vec<SpeakerLine>, 
         let speaker = *renumbered.entry(model_speaker).or_insert(next);
 
         match lines.last_mut() {
-            Some(line) if line.speaker == speaker => {
+            Some(line) if line.speaker == speaker && continues(line, piece) => {
                 if !spaced {
                     line.text.push(' ');
                 }
                 line.text.push_str(&piece.text);
+                line.end_ms = line.end_ms.max(piece.t1_ms);
             }
             _ => lines.push(SpeakerLine {
                 speaker,
                 start_ms: piece.t0_ms,
+                end_ms: piece.t1_ms.max(piece.t0_ms),
                 text: piece.text.clone(),
             }),
         }
@@ -239,14 +264,70 @@ pub fn speaker_name(names: &BTreeMap<u32, String>, speaker: u32) -> String {
         .unwrap_or_else(|| format!("Speaker {speaker}"))
 }
 
-/// The transcript as text, one "Name: words" paragraph per line.
+/// The transcript as text, one "Name: words" paragraph each time the
+/// speaker changes.
 pub fn render(lines: &[SpeakerLine], names: &BTreeMap<u32, String>) -> String {
-    lines
-        .iter()
-        .filter(|line| !line.text.is_empty())
-        .map(|line| format!("{}: {}", speaker_name(names, line.speaker), line.text))
+    let mut paragraphs: Vec<(u32, String)> = Vec::new();
+    for line in lines.iter().filter(|line| !line.text.is_empty()) {
+        match paragraphs.last_mut() {
+            Some((speaker, text)) if *speaker == line.speaker => {
+                text.push(' ');
+                text.push_str(&line.text);
+            }
+            _ => paragraphs.push((line.speaker, line.text.clone())),
+        }
+    }
+    paragraphs
+        .into_iter()
+        .map(|(speaker, text)| format!("{}: {}", speaker_name(names, speaker), text))
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// `HH:MM:SS.mmm`, as WebVTT writes times.
+fn vtt_time(ms: i64) -> String {
+    let ms = ms.max(0);
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        ms / 3_600_000,
+        ms / 60_000 % 60,
+        ms / 1000 % 60,
+        ms % 1000
+    )
+}
+
+/// The transcript as a WebVTT file: one cue per line, with the speaker's
+/// name as its voice (`<v Name>`), as Teams writes them. A line saved
+/// without an end time ends where the next one starts.
+pub fn to_vtt(lines: &[SpeakerLine], names: &BTreeMap<u32, String>) -> String {
+    let lines: Vec<&SpeakerLine> = lines.iter().filter(|l| !l.text.is_empty()).collect();
+    let mut vtt = String::from("WEBVTT\n");
+    for (i, line) in lines.iter().enumerate() {
+        let end = if line.end_ms > line.start_ms {
+            line.end_ms
+        } else {
+            lines
+                .get(i + 1)
+                .map(|next| next.start_ms)
+                .filter(|&next| next > line.start_ms)
+                .unwrap_or(line.start_ms + 3000)
+        };
+        // Cue text can't hold "-->" or a raw "<" / "&".
+        let escape = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        vtt.push_str(&format!(
+            "\n{}\n{} --> {}\n<v {}>{}</v>\n",
+            i + 1,
+            vtt_time(line.start_ms),
+            vtt_time(end),
+            escape(&speaker_name(names, line.speaker)),
+            escape(&line.text)
+        ));
+    }
+    vtt
 }
 
 #[cfg(test)]
@@ -301,11 +382,13 @@ mod tests {
                 SpeakerLine {
                     speaker: 1,
                     start_ms: 0,
+                    end_ms: 900,
                     text: "Hello there.".into()
                 },
                 SpeakerLine {
                     speaker: 2,
                     start_ms: 1200,
+                    end_ms: 1900,
                     text: "Hi, Dana.".into()
                 },
             ]
@@ -314,7 +397,7 @@ mod tests {
 
     #[test]
     fn a_word_in_a_pause_stays_with_the_last_speaker() {
-        let pieces = [word(0, 500, " Yes"), word(2000, 2300, " okay")];
+        let pieces = [word(0, 500, " Yes"), word(1800, 2300, " okay")];
         let turns = [turn(0, 600, 2), turn(5000, 6000, 1)];
         let lines = label(&pieces, &turns);
         assert_eq!(lines.len(), 1);
@@ -344,23 +427,66 @@ mod tests {
         assert!(label(&[word(0, 100, " hi")], &[]).is_empty());
     }
 
+    fn line(speaker: u32, start_ms: i64, end_ms: i64, text: &str) -> SpeakerLine {
+        SpeakerLine {
+            speaker,
+            start_ms,
+            end_ms,
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn long_talk_is_split_into_caption_lines_at_sentences_and_pauses() {
+        let pieces = [
+            word(0, 3000, " One two three."),
+            word(3000, 6500, " Four five six."),
+            // A sentence ended past 6 s: a new line.
+            word(6600, 7000, " Seven"),
+            // A long pause: a new line.
+            word(9000, 9500, " eight."),
+        ];
+        let lines = label(&pieces, &[turn(0, 10_000, 1)]);
+        let spans: Vec<_> = lines.iter().map(|l| (l.start_ms, l.end_ms)).collect();
+        assert_eq!(spans, vec![(0, 6500), (6600, 7000), (9000, 9500)]);
+        // Still one paragraph on screen.
+        assert_eq!(
+            render(&lines, &BTreeMap::new()),
+            "Speaker 1: One two three. Four five six. Seven eight."
+        );
+    }
+
     #[test]
     fn render_uses_given_names_and_falls_back() {
-        let lines = vec![
-            SpeakerLine {
-                speaker: 1,
-                start_ms: 0,
-                text: "Hi.".into(),
-            },
-            SpeakerLine {
-                speaker: 2,
-                start_ms: 900,
-                text: "Hello.".into(),
-            },
-        ];
+        let lines = vec![line(1, 0, 800, "Hi."), line(2, 900, 1500, "Hello.")];
         let mut names = BTreeMap::new();
         names.insert(1, "Dana".to_string());
         names.insert(2, "  ".to_string());
         assert_eq!(render(&lines, &names), "Dana: Hi.\n\nSpeaker 2: Hello.");
+    }
+
+    #[test]
+    fn writes_a_vtt_that_reads_back() {
+        let lines = vec![
+            line(1, 18_620, 24_620, "With the reservation setting."),
+            line(2, 3_725_180, 3_725_580, "Yeah <sure> & fine."),
+            // Saved before end times: ends where the next line starts.
+            line(1, 3_726_000, 0, "Okay."),
+            line(2, 3_728_000, 0, "Bye."),
+        ];
+        let mut names = BTreeMap::new();
+        names.insert(1, "Spider Man".to_string());
+        let vtt = to_vtt(&lines, &names);
+        assert!(vtt.starts_with("WEBVTT\n\n1\n00:00:18.620 --> 00:00:24.620\n<v Spider Man>With the reservation setting.</v>\n"));
+        assert!(vtt.contains(
+            "01:02:05.180 --> 01:02:05.580\n<v Speaker 2>Yeah &lt;sure&gt; &amp; fine.</v>"
+        ));
+        assert!(vtt.contains("01:02:06.000 --> 01:02:08.000\n<v Spider Man>Okay.</v>"));
+        assert!(vtt.contains("01:02:08.000 --> 01:02:11.000\n<v Speaker 2>Bye.</v>"));
+
+        let cues = vtt::parse(&vtt).unwrap();
+        assert_eq!(cues.len(), 4);
+        assert_eq!(cues[0].name, "Spider Man");
+        assert_eq!((cues[1].start_ms, cues[1].end_ms), (3_725_180, 3_725_580));
     }
 }

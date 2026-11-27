@@ -991,6 +991,18 @@ async toggleHistoryEntrySaved(id: number) : Promise<Result<null, string>> {
 }
 },
 /**
+ * Save a speaker-labelled History entry's transcript as a WebVTT file at
+ * `path`, one cue per line with the speaker's name.
+ */
+async exportHistoryVtt(id: number, path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("export_history_vtt", { id, path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
  * Name a speaker in a speaker-labelled History entry; an empty name goes
  * back to "Speaker N".
  */
@@ -1555,7 +1567,11 @@ export type SpeakerLine = { speaker: number;
 /**
  * When the line starts, in milliseconds from the start of the file.
  */
-start_ms: number; text: string }
+start_ms: number; 
+/**
+ * When it ends; 0 for lines saved before end times were kept.
+ */
+end_ms?: number; text: string }
 /**
  * Phase of the streaming overlay card, emitted to drive its UI state.
  */

@@ -61,6 +61,28 @@ pub fn detach_meeting_transcript(
     Ok(())
 }
 
+/// Save a speaker-labelled History entry's transcript as a WebVTT file at
+/// `path`, one cue per line with the speaker's name.
+#[tauri::command]
+#[specta::specta]
+pub async fn export_history_vtt(
+    history_manager: State<'_, Arc<HistoryManager>>,
+    id: i64,
+    path: String,
+) -> Result<(), String> {
+    let entry = history_manager
+        .get_entry_by_id(id)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("History entry {id} not found"))?;
+    let lines = entry
+        .speaker_lines
+        .filter(|lines| !lines.is_empty())
+        .ok_or_else(|| "This transcript has no speaker labels or times to save".to_string())?;
+    let vtt = crate::speakers::to_vtt(&lines, &entry.speaker_names.unwrap_or_default());
+    std::fs::write(&path, vtt).map_err(|e| format!("Couldn't save the file: {e}"))
+}
+
 /// Name a speaker in a speaker-labelled History entry; an empty name goes
 /// back to "Speaker N".
 #[tauri::command]

@@ -7,7 +7,9 @@ import React, {
 } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { readFile } from "@tauri-apps/plugin-fs";
+import { save } from "@tauri-apps/plugin-dialog";
 import {
+  Captions,
   Check,
   Copy,
   FileAudio,
@@ -401,6 +403,7 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
 }) => {
   const { t, i18n } = useTranslation();
   const [showCopied, setShowCopied] = useState(false);
+  const [showSaved, setShowSaved] = useState(false);
   // Pressed cancel: a running job stops after its current chunk.
   const [cancelling, setCancelling] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -444,6 +447,30 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
 
     setShowCopied(true);
     setTimeout(() => setShowCopied(false), 2000);
+  };
+
+  const hasSpeakerLines = (entry.speaker_lines?.length ?? 0) > 0;
+
+  const handleSaveVtt = async () => {
+    // "Meeting.mp4" -> "Meeting.vtt"
+    const base = (entry.source_name ?? "transcript").replace(/\.[^.\\/]+$/, "");
+    const path = await save({
+      defaultPath: `${base}.vtt`,
+      filters: [
+        { name: t("settings.history.saveVtt.files"), extensions: ["vtt"] },
+      ],
+    });
+    if (!path) return;
+    const result = await commands.exportHistoryVtt(entry.id, path);
+    if (result.status === "error") {
+      notify({
+        title: t("settings.history.saveVtt.error"),
+        detail: result.error,
+      });
+      return;
+    }
+    setShowSaved(true);
+    setTimeout(() => setShowSaved(false), 2000);
   };
 
   const handleDeleteEntry = async () => {
@@ -493,6 +520,19 @@ const HistoryEntryComponent: React.FC<HistoryEntryProps> = ({
               <Copy width={16} height={16} />
             )}
           </IconButton>
+          {hasSpeakerLines && (
+            <IconButton
+              onClick={() => void handleSaveVtt()}
+              disabled={retrying}
+              title={t("settings.history.saveVtt.button")}
+            >
+              {showSaved ? (
+                <Check width={16} height={16} />
+              ) : (
+                <Captions width={16} height={16} />
+              )}
+            </IconButton>
+          )}
           <IconButton
             onClick={onToggleSaved}
             active={entry.saved}
